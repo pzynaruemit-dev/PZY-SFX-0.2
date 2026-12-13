@@ -1,0 +1,101 @@
+# Copyright (c) 2026 PZY. All Rights Reserved.
+name: Build PZY SFX 0.1
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'PZY_SFX_0.1_Source.zip'
+      - '.github/workflows/build.yml'
+      - 'build.gradle'
+      - 'gradle.properties'
+      - 'settings.gradle'
+      - 'src/**'
+      - 'tools/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pzy-sfx-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate and build Fabric 1.21.1 mod
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Locate and prepare source project
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f PZY_SFX_0.1_Source.zip && -s PZY_SFX_0.1_Source.zip ]]; then
+            echo "Found source archive. Validating and extracting it."
+            python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          import stat
+          archive = Path('PZY_SFX_0.1_Source.zip')
+          project = Path('project')
+          project.mkdir(exist_ok=True)
+          with ZipFile(archive) as source:
+              bad = source.testzip()
+              if bad:
+                  raise SystemExit(f'Corrupt ZIP member: {bad}')
+              for info in source.infolist():
+                  name = PurePosixPath(info.filename)
+                  if name.is_absolute() or '..' in name.parts:
+                      raise SystemExit(f'Unsafe ZIP path: {info.filename}')
+                  mode = (info.external_attr >> 16) & 0o170000
+                  if mode == stat.S_IFLNK:
+                      raise SystemExit(f'Symbolic link not allowed: {info.filename}')
+              source.extractall(project)
+          PY
+            PROJECT_DIR=project
+          elif [[ -f build.gradle && -f gradle.properties && -f tools/validate_source.py ]]; then
+            echo "Using source files checked out at repository root."
+            PROJECT_DIR=.
+          else
+            echo "ERROR: PZY source project was not found." >&2
+            echo "Upload PZY_SFX_0.1_Source.zip to the repository root, or upload the extracted project files including build.gradle, gradle.properties, src/, and tools/." >&2
+            echo "The workflow file alone is not enough to build the mod." >&2
+            exit 1
+          fi
+          test -f "$PROJECT_DIR/build.gradle"
+          test -f "$PROJECT_DIR/tools/validate_source.py"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Validate PZY source, sound events and audio metadata
+        run: python "${{ steps.source.outputs.project_dir }}/tools/validate_source.py"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Build PZY SFX
+        run: gradle --no-daemon --console=plain --stacktrace -p "${{ steps.source.outputs.project_dir }}" clean build
+
+      - name: Verify installable JAR
+        run: python "${{ steps.source.outputs.project_dir }}/tools/verify_jar.py" "${{ steps.source.outputs.project_dir }}/build/libs/pzy-sfx-0.1.jar"
+
+      - name: Upload installable JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: PZY-SFX-0.1-Fabric-1.21.1
+          path: ${{ steps.source.outputs.project_dir }}/build/libs/pzy-sfx-0.1.jar
+          if-no-files-found: error
+          retention-days: 30
